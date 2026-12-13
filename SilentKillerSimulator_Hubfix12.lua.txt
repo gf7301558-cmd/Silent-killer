@@ -1,0 +1,1650 @@
+--[[
+================================================================================
+ SILENT KILLER SIMULATOR - AUTOMATION / TRAINER SCRIPT (fix12)
+ Target game : Silent Killer Simulator by RomeX Labs (Roblox)
+ Runtime     : Luau script for Delta Client / third-party Roblox executors.
+               Expects: fireproximityprompt, getconnections, and (optional for
+               Remote Logger) getrawmetatable, setreadonly, newcclosure,
+               getnamecallmethod.
+
+ GROUND TRUTH
+ - Confirmed from in-game video:
+   * Knife tool name: "Knife"
+   * On-screen targets: "The Influencer", "The Watch Captain", "The Tech Founder"
+   * Real RemoteEvents logged:
+     - ReplicatedStorage.HITM.Remotes.Melee (.FireServer)
+     - ReplicatedStorage.HITM.Remotes.Fire (.FireServer)
+     - ReplicatedStorage.HITM.Remotes.Action (.FireServer)
+     - ReplicatedStorage.HITM.Remotes.Sync (.FireServer)
+ - Still ASSUMED: RemoteEvent argument signatures (not guessed), GunToolNames,
+   CameraNameFragments, LootNameFragments.
+
+ DECLINED - NOT IN THIS SCRIPT, ON PURPOSE
+ - No Robux gamepass ownership spoofing.
+ - No free Cash-tier item unlock without Cash.
+
+ STATUS
+ Static edit outside Roblox. Not run in-game.
+================================================================================
+--]]
+
+----------------------------------------------------------------------
+-- SERVICES
+----------------------------------------------------------------------
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	Players.PlayerAdded:Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+-- Guard against double execution: cleanly unload previous instance first
+local GlobalEnv = (typeof(getgenv) == "function" and getgenv()) or _G
+if GlobalEnv.__SKS_HUB and typeof(GlobalEnv.__SKS_HUB.Unload) == "function" then
+	pcall(GlobalEnv.__SKS_HUB.Unload)
+end
+
+print("[SKS] services loaded, LocalPlayer =", LocalPlayer)
+
+----------------------------------------------------------------------
+-- CONFIG
+----------------------------------------------------------------------
+local CONFIG = {
+	KnifeToolName = "Knife", -- CONFIRMED in-game
+	GunToolNames = { "Silenced Pistol", "Pistol", "MP5", "M4A1", "Minigun" }, -- ASSUMED (Silenced Pistol confirmed)
+
+	-- Targets only (matched against Model.Name, Humanoid.DisplayName, and BillboardGui text)
+	TargetNameWhitelist = {
+		"The Tech Founder",
+		"The Watch Captain",
+		"The Watch Guard",
+		"The Influencer",
+		"The Developer",
+	},
+
+	CameraNameFragments = { "camera", "cctv" }, -- ASSUMED
+	LootNameFragments = { "loot", "valuable", "sunglasses", "laptop", "watch", "goldbar", "gold bar", "cash" }, -- ASSUMED
+
+	KillAuraRange = 500,
+	KillAuraRetryCooldown = 3.0, -- seconds before re-attempting the SAME target
+	KillAuraTeleportCooldown = 1.5, -- mandatory pause between teleports
+	KillAuraMaxWaitPerTarget = 10, -- max seconds to stay behind target waiting for kill
+	KillAuraAutoActivate = false, -- false = wait for your manual MELEE
+	KillAuraReturnAfterKill = true, -- return to original position after target dies/timeout
+	ApproachOffset = 2.0, -- studs behind target (closer so moving targets stay in MELEE range)
+	KillAuraAimCamera = true, -- aim crosshair at target torso during Kill Aura
+	TravelSpeed = 35, -- CONFIRMED max safe speed without server rubberband
+	TravelStepInterval = 0.05, -- seconds per movement step
+	UseUndergroundTransit = true, -- drop below floor during transit so civilians lose line-of-sight
+	UndergroundDepth = 10, -- studs below floor during underground transit
+	ArriveSettleTime = 0.25,
+	ActionSettleTime = 0.35,
+	FarmLoopDelay = 1.0,
+	CameraRebreakCooldown = 2.0,
+}
+
+----------------------------------------------------------------------
+-- STATE & RUNTIME TRACKING
+----------------------------------------------------------------------
+local State = {
+	WalkSpeed = 16,
+	JumpHeight = 7.2,
+	FlySpeed = 60,
+	TruckCFrame = nil,
+	KillAura = false,
+	CameraBreaker = false,
+	Farm = false,
+	RemoteLogger = false,
+}
+
+local Connections = {}
+local RunIds = { KillAura = 0, CameraBreaker = 0, Farm = 0 }
+local HubGui = nil
+
+local function DisconnectKey(key)
+	local conn = Connections[key]
+	if conn then
+		pcall(function()
+			conn:Disconnect()
+		end)
+		Connections[key] = nil
+	end
+end
+
+----------------------------------------------------------------------
+-- LOG PANEL
+----------------------------------------------------------------------
+local LogLabel
+local LogLines = {}
+local function Log(msg)
+	msg = tostring(msg)
+	print("[SKS]", msg)
+	table.insert(LogLines, msg)
+	if #LogLines > 14 then
+		table.remove(LogLines, 1)
+	end
+	if LogLabel then
+		LogLabel.Text = table.concat(LogLines, "\n")
+	end
+end
+
+----------------------------------------------------------------------
+-- LOW-LEVEL UTILITIES
+----------------------------------------------------------------------
+local function GetCharacter()
+	return LocalPlayer.Character
+end
+
+local function GetHumanoid()
+	local char = GetCharacter()
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function GetRoot()
+	local char = GetCharacter()
+	if not char then
+		return nil
+	end
+	return char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso") or char.PrimaryPart
+end
+
+local function IsToolEquipped(name)
+	local char = GetCharacter()
+	if not char then
+		return false
+	end
+	local tool = char:FindFirstChildOfClass("Tool")
+	return tool ~= nil and tool.Name == name
+end
+
+local function IsAnyGunEquipped()
+	local char = GetCharacter()
+	if not char then
+		return false
+	end
+	local tool = char:FindFirstChildOfClass("Tool")
+	if not tool then
+		return false
+	end
+	for _, gunName in ipairs(CONFIG.GunToolNames) do
+		if tool.Name == gunName then
+			return true
+		end
+	end
+	return false
+end
+
+local function NameMatchesFragments(name, fragments)
+	local lower = string.lower(name)
+	for _, frag in ipairs(fragments) do
+		if string.find(lower, string.lower(frag), 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function SafeCall(fn, ...)
+	local ok, result = pcall(fn, ...)
+	if not ok then
+		Log("Error: " .. tostring(result))
+		return nil
+	end
+	return result
+end
+
+local function IsValidVector3(v)
+	return typeof(v) == "Vector3"
+		and v.X == v.X and v.Y == v.Y and v.Z == v.Z
+		and math.abs(v.X) < math.huge and math.abs(v.Y) < math.huge and math.abs(v.Z) < math.huge
+end
+
+----------------------------------------------------------------------
+-- INTERACTION PRIMITIVES
+----------------------------------------------------------------------
+local function FindPromptIn(instance)
+	if not instance then
+		return nil
+	end
+	if instance:IsA("ProximityPrompt") then
+		return instance
+	end
+	for _, desc in ipairs(instance:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") then
+			return desc
+		end
+	end
+	return nil
+end
+
+local function FindNearestPrompt(position, maxDist)
+	if not IsValidVector3(position) then
+		return nil
+	end
+	local bestPrompt = nil
+	local bestDist = maxDist or 20
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if inst:IsA("ProximityPrompt") and inst.Enabled then
+			local parent = inst.Parent
+			local pPos = nil
+			if parent then
+				if parent:IsA("BasePart") then
+					pPos = parent.Position
+				elseif parent:IsA("Attachment") and parent.Parent and parent.Parent:IsA("BasePart") then
+					pPos = parent.WorldPosition
+				elseif parent:IsA("Model") then
+					local part = parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart", true)
+					pPos = part and part.Position
+				end
+			end
+			if pPos then
+				local d = (pPos - position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					bestPrompt = inst
+				end
+			end
+		end
+	end
+	return bestPrompt
+end
+
+local function TryFirePrompt(prompt)
+	if not prompt then
+		return false
+	end
+	if typeof(fireproximityprompt) ~= "function" then
+		Log("fireproximityprompt is not available in this executor")
+		return false
+	end
+	local ok = pcall(fireproximityprompt, prompt)
+	return ok
+end
+
+local function TrySimulateClick(button)
+	if not button then
+		return false
+	end
+	if typeof(getconnections) ~= "function" then
+		Log("getconnections is not available in this executor")
+		return false
+	end
+	local ok, conns = pcall(getconnections, button.MouseButton1Click)
+	if not ok or not conns then
+		return false
+	end
+	local firedAny = false
+	for _, conn in ipairs(conns) do
+		local fireOk = pcall(function()
+			conn:Fire()
+		end)
+		firedAny = firedAny or fireOk
+	end
+	return firedAny
+end
+
+----------------------------------------------------------------------
+-- TELEPORT-ASSIST
+----------------------------------------------------------------------
+local function TeleportAssistAction(targetPosition, actionFn, approachPositionOverride)
+	local hrp = GetRoot()
+	if not hrp or not IsValidVector3(targetPosition) then
+		return false
+	end
+	local originalCFrame = hrp.CFrame
+	local ok = pcall(function()
+		local approachPos = approachPositionOverride
+		if not IsValidVector3(approachPos) then
+			local offset = CONFIG.ApproachOffset
+			if not offset or offset == 0 then
+				offset = 0.1
+			end
+			approachPos = targetPosition + Vector3.new(0, 0, offset)
+		end
+		if (approachPos - targetPosition).Magnitude < 0.01 then
+			approachPos = targetPosition + Vector3.new(0, 0, 0.1)
+		end
+		hrp.CFrame = CFrame.lookAt(approachPos, targetPosition)
+		task.wait(CONFIG.ArriveSettleTime)
+		actionFn()
+		task.wait(CONFIG.ActionSettleTime)
+	end)
+	pcall(function()
+		if hrp and hrp.Parent then
+			hrp.CFrame = originalCFrame
+		end
+	end)
+	return ok
+end
+
+----------------------------------------------------------------------
+-- WORLD SCANNING
+----------------------------------------------------------------------
+local function IsPlayerCharacter(model)
+	return Players:GetPlayerFromCharacter(model) ~= nil
+end
+
+local function IsHumanoidActuallyAlive(hum)
+	if not hum or not hum.Parent or hum.Health <= 0 then
+		return false
+	end
+	local ok, state = pcall(function()
+		return hum:GetState()
+	end)
+	if ok and state == Enum.HumanoidStateType.Dead then
+		return false
+	end
+	return true
+end
+
+local function ModelMatchesTargetWhitelist(model, hum)
+	if #CONFIG.TargetNameWhitelist == 0 then
+		return true
+	end
+	local modelLower = string.lower(model.Name or "")
+	local dispLower = string.lower((hum and hum.DisplayName) or "")
+	for _, targetName in ipairs(CONFIG.TargetNameWhitelist) do
+		local tLower = string.lower(targetName)
+		if modelLower == tLower or string.find(modelLower, tLower, 1, true) then
+			return true
+		end
+		if dispLower ~= "" and (dispLower == tLower or string.find(dispLower, tLower, 1, true)) then
+			return true
+		end
+	end
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("TextLabel") and desc.Text and desc.Text ~= "" then
+			local txtLower = string.lower(desc.Text)
+			for _, targetName in ipairs(CONFIG.TargetNameWhitelist) do
+				if string.find(txtLower, string.lower(targetName), 1, true) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function GetAllNPCs()
+	local npcs = {}
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if inst:IsA("Humanoid") and IsHumanoidActuallyAlive(inst) then
+			local model = inst.Parent
+			if model and not IsPlayerCharacter(model) and ModelMatchesTargetWhitelist(model, inst) then
+				table.insert(npcs, model)
+			end
+		end
+	end
+	return npcs
+end
+
+local function ScanNPCs()
+	local count = 0
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if inst:IsA("Humanoid") then
+			local model = inst.Parent
+			if model and not IsPlayerCharacter(model) then
+				count = count + 1
+				local alive = IsHumanoidActuallyAlive(inst) and "ALIVE" or "DEAD"
+				local matched = ModelMatchesTargetWhitelist(model, inst) and " [TARGET]" or ""
+				Log(string.format("NPC: %s | Disp: %s | %s%s", model.Name, tostring(inst.DisplayName), alive, matched))
+			end
+		end
+	end
+	Log("Scan NPCs: total " .. count .. " non-player humanoid(s)")
+end
+
+local function GetNPCPosition(model)
+	if not model then
+		return nil
+	end
+	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+	return root and root.Position
+end
+
+local function GetInstancePosition(inst)
+	if not inst then
+		return nil
+	end
+	if inst:IsA("BasePart") then
+		return inst.Position
+	end
+	if inst:IsA("Model") then
+		local part = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+		return part and part.Position
+	end
+	return nil
+end
+
+local function GetCamerasInWorkspace()
+	local cams = {}
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if (inst:IsA("Model") or inst:IsA("BasePart")) and NameMatchesFragments(inst.Name, CONFIG.CameraNameFragments) then
+			table.insert(cams, inst)
+		end
+	end
+	return cams
+end
+
+----------------------------------------------------------------------
+-- MOVEMENT: WALKSPEED / JUMP
+----------------------------------------------------------------------
+local function ApplyMovementStats()
+	local hum = GetHumanoid()
+	if not hum then
+		return
+	end
+	hum.WalkSpeed = State.WalkSpeed
+	pcall(function()
+		if hum.UseJumpPower then
+			hum.JumpPower = State.JumpHeight
+		else
+			hum.JumpHeight = State.JumpHeight
+		end
+	end)
+end
+
+Connections.CharacterAdded = LocalPlayer.CharacterAdded:Connect(function()
+	task.wait(0.5)
+	ApplyMovementStats()
+end)
+
+Connections.MovementLoop = RunService.Heartbeat:Connect(function()
+	local hum = GetHumanoid()
+	if hum and hum.WalkSpeed ~= State.WalkSpeed then
+		ApplyMovementStats()
+	end
+end)
+
+----------------------------------------------------------------------
+-- NOCLIP
+----------------------------------------------------------------------
+local function SetNoclip(enabled)
+	DisconnectKey("Noclip")
+	if enabled then
+		Connections.Noclip = RunService.Stepped:Connect(function()
+			local char = GetCharacter()
+			if not char then
+				return
+			end
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") then
+					part.CanCollide = false
+				end
+			end
+		end)
+	end
+end
+
+----------------------------------------------------------------------
+-- FLY
+----------------------------------------------------------------------
+local FlyBodyVelocity = nil
+local FlyKeys = { W = false, A = false, S = false, D = false, Space = false, LeftControl = false }
+local FlyKeyMap = {
+	[Enum.KeyCode.W] = "W",
+	[Enum.KeyCode.A] = "A",
+	[Enum.KeyCode.S] = "S",
+	[Enum.KeyCode.D] = "D",
+	[Enum.KeyCode.Space] = "Space",
+	[Enum.KeyCode.LeftControl] = "LeftControl",
+}
+
+local function SetFly(enabled)
+	DisconnectKey("FlyLoop")
+	if FlyBodyVelocity then
+		pcall(function()
+			FlyBodyVelocity:Destroy()
+		end)
+		FlyBodyVelocity = nil
+	end
+
+	if enabled then
+		local hrp = GetRoot()
+		if not hrp then
+			Log("Fly: no HumanoidRootPart yet, try again after spawning")
+			return
+		end
+		FlyBodyVelocity = Instance.new("BodyVelocity")
+		FlyBodyVelocity.MaxForce = Vector3.new(1, 1, 1) * math.huge
+		FlyBodyVelocity.Velocity = Vector3.new(0, 0, 0)
+		FlyBodyVelocity.Parent = hrp
+
+		Connections.FlyLoop = RunService.Heartbeat:Connect(function()
+			local root = GetRoot()
+			if not root or not FlyBodyVelocity or FlyBodyVelocity.Parent ~= root then
+				return
+			end
+			local camera = Workspace.CurrentCamera
+			if not camera then
+				return
+			end
+			local dir = Vector3.new(0, 0, 0)
+			if FlyKeys.W then dir = dir + camera.CFrame.LookVector end
+			if FlyKeys.S then dir = dir - camera.CFrame.LookVector end
+			if FlyKeys.A then dir = dir - camera.CFrame.RightVector end
+			if FlyKeys.D then dir = dir + camera.CFrame.RightVector end
+			if FlyKeys.Space then dir = dir + Vector3.new(0, 1, 0) end
+			if FlyKeys.LeftControl then dir = dir - Vector3.new(0, 1, 0) end
+			if dir.Magnitude > 0 then
+				dir = dir.Unit
+			end
+			FlyBodyVelocity.Velocity = dir * State.FlySpeed
+		end)
+	end
+end
+
+Connections.FlyInputBegan = UserInputService.InputBegan:Connect(function(input, gpe)
+	if gpe then
+		return
+	end
+	local key = FlyKeyMap[input.KeyCode]
+	if key then
+		FlyKeys[key] = true
+	end
+end)
+
+Connections.FlyInputEnded = UserInputService.InputEnded:Connect(function(input, _gpe)
+	local key = FlyKeyMap[input.KeyCode]
+	if key then
+		FlyKeys[key] = false
+	end
+end)
+
+----------------------------------------------------------------------
+-- ANTI-AFK
+----------------------------------------------------------------------
+local function SetAntiAFK(enabled)
+	DisconnectKey("AntiAFK")
+	if enabled then
+		Connections.AntiAFK = LocalPlayer.Idled:Connect(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+			Log("Anti-AFK: nudged input on Idled")
+		end)
+	end
+end
+
+----------------------------------------------------------------------
+-- ACTION HINT READER (only skips filming witnesses)
+----------------------------------------------------------------------
+local function GetCurrentWitnessHint()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return nil
+	end
+	for _, inst in ipairs(playerGui:GetDescendants()) do
+		if inst:IsA("TextLabel") and inst.Visible and inst.Text and inst.Text ~= "" then
+			local lower = string.lower(inst.Text)
+			if string.find(lower, "before it's posted", 1, true) then
+				return lower
+			end
+		end
+	end
+	return nil
+end
+
+----------------------------------------------------------------------
+-- TAKEDOWN (holds behind target until killed or timeout; no premature return)
+----------------------------------------------------------------------
+local function ComputeBehindCFrame(npcRoot)
+	local pos = npcRoot.Position
+	if not IsValidVector3(pos) then
+		return nil
+	end
+	local lv = npcRoot.CFrame.LookVector
+	local flatLook = Vector3.new(lv.X, 0, lv.Z)
+	if flatLook.Magnitude < 0.01 then
+		flatLook = Vector3.new(0, 0, -1)
+	else
+		flatLook = flatLook.Unit
+	end
+	local backstabDistance = CONFIG.ApproachOffset
+	if not backstabDistance or backstabDistance < 1 then
+		backstabDistance = 3.0
+	end
+	local approachPos = Vector3.new(
+		pos.X - flatLook.X * backstabDistance,
+		pos.Y,
+		pos.Z - flatLook.Z * backstabDistance
+	)
+	return CFrame.lookAt(approachPos, Vector3.new(pos.X, approachPos.Y, pos.Z))
+end
+
+local function MoveLinearTo(hrp, destPos, finalCFrame, speed, dt, shouldAbortFn)
+	local maxStep = speed * dt
+	local maxSteps = 800 -- hard safety bound
+	for _ = 1, maxSteps do
+		if shouldAbortFn and shouldAbortFn() then
+			return false
+		end
+		if not hrp or not hrp.Parent then
+			return false
+		end
+		local curPos = hrp.Position
+		local delta = destPos - curPos
+		local dist = delta.Magnitude
+		hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+		if dist <= maxStep then
+			if finalCFrame then
+				hrp.CFrame = finalCFrame
+			else
+				hrp.CFrame = CFrame.new(destPos)
+			end
+			return true
+		end
+		local nextPos = curPos + (delta.Unit * maxStep)
+		hrp.CFrame = CFrame.new(nextPos)
+		task.wait(dt)
+	end
+	return false
+end
+
+local function SmoothMoveTo(targetCFrame, shouldAbortFn, useUnderground)
+	local hrp = GetRoot()
+	if not hrp or not targetCFrame then
+		return false
+	end
+	local targetPos = targetCFrame.Position
+	if not IsValidVector3(targetPos) then
+		return false
+	end
+
+	local speed = CONFIG.TravelSpeed
+	if not speed or speed < 5 then
+		speed = 35
+	end
+	local dt = CONFIG.TravelStepInterval or 0.05
+	if useUnderground == nil then
+		useUnderground = CONFIG.UseUndergroundTransit
+	end
+
+	-- Temporarily disable character collisions during transit
+	local savedCollide = {}
+	local char = GetCharacter()
+	if char and not Connections.Noclip then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				savedCollide[part] = part.CanCollide
+				part.CanCollide = false
+			end
+		end
+	end
+
+	local reached = false
+	local curPos = hrp.Position
+	local horizDist = Vector3.new(targetPos.X - curPos.X, 0, targetPos.Z - curPos.Z).Magnitude
+
+	if useUnderground and horizDist > 8 then
+		local depth = CONFIG.UndergroundDepth or 10
+		local travelY = math.min(curPos.Y, targetPos.Y) - depth
+		local dropPos = Vector3.new(curPos.X, travelY, curPos.Z)
+		local underDest = Vector3.new(targetPos.X, travelY, targetPos.Z)
+
+		-- 1) Drop underground to break civilian line-of-sight
+		if MoveLinearTo(hrp, dropPos, nil, speed, dt, shouldAbortFn) then
+			-- 2) Travel horizontally underground
+			if MoveLinearTo(hrp, underDest, nil, speed, dt, shouldAbortFn) then
+				-- 3) Rise back up right at destination
+				reached = MoveLinearTo(hrp, targetPos, targetCFrame, speed, dt, shouldAbortFn)
+			end
+		end
+	else
+		reached = MoveLinearTo(hrp, targetPos, targetCFrame, speed, dt, shouldAbortFn)
+	end
+
+	-- Restore collisions if Noclip isn't active
+	if not Connections.Noclip then
+		for part, wasCollide in pairs(savedCollide) do
+			if part and part.Parent then
+				pcall(function()
+					part.CanCollide = wasCollide
+				end)
+			end
+		end
+	end
+	return reached
+end
+
+local function AttemptTakedown(npcModel, maxWaitSeconds, shouldAbortFn)
+	if not npcModel or not npcModel.Parent then
+		return false
+	end
+	local hum = npcModel:FindFirstChildOfClass("Humanoid")
+	if not hum or not IsHumanoidActuallyAlive(hum) then
+		return false
+	end
+	local npcRoot = npcModel:FindFirstChild("HumanoidRootPart")
+	if not npcRoot then
+		return false
+	end
+	local initialBehind = ComputeBehindCFrame(npcRoot)
+	if not initialBehind then
+		return false
+	end
+
+	local hrp = GetRoot()
+	if not hrp then
+		return false
+	end
+	local originalCFrame = hrp.CFrame
+	local exitReason = "timeout"
+
+	local ok = pcall(function()
+		local arrived = SmoothMoveTo(initialBehind, shouldAbortFn)
+		if not arrived then
+			exitReason = "aborted"
+			return
+		end
+		task.wait(CONFIG.ArriveSettleTime)
+
+		if shouldAbortFn and shouldAbortFn() then
+			exitReason = "aborted"
+			return
+		end
+
+		local witnessHint = GetCurrentWitnessHint()
+		if witnessHint then
+			exitReason = "witness"
+			Log("Kill Aura: skipped witness " .. npcModel.Name)
+			return
+		end
+
+		-- Track smoothly every frame on Heartbeat (avoids 0.1s snap desync on moving targets)
+		-- and keep camera crosshair aimed at the target torso so MELEE raycasts land.
+		local trackConn = RunService.Heartbeat:Connect(function()
+			if not npcRoot or not npcRoot.Parent or not hrp or not hrp.Parent then
+				return
+			end
+			local behindCF = ComputeBehindCFrame(npcRoot)
+			if behindCF then
+				hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+				hrp.CFrame = behindCF
+			end
+			if CONFIG.KillAuraAimCamera then
+				local cam = Workspace.CurrentCamera
+				if cam then
+					cam.CFrame = CFrame.lookAt(cam.CFrame.Position, npcRoot.Position)
+				end
+			end
+		end)
+
+		local waited = 0
+		local step = 0.05
+		local limit = maxWaitSeconds or CONFIG.KillAuraMaxWaitPerTarget
+		while waited < limit do
+			if shouldAbortFn and shouldAbortFn() then
+				exitReason = "aborted"
+				break
+			end
+			if not hum.Parent or not npcRoot.Parent or not IsHumanoidActuallyAlive(hum) then
+				exitReason = "killed"
+				break
+			end
+			task.wait(step)
+			waited = waited + step
+		end
+
+		if trackConn then
+			pcall(function()
+				trackConn:Disconnect()
+			end)
+		end
+		Log("Kill Aura [" .. npcModel.Name .. "]: " .. exitReason .. string.format(" (%.1fs)", waited))
+	end)
+
+	-- ONLY return to originalCFrame if the target was actually killed
+	if CONFIG.KillAuraReturnAfterKill and exitReason == "killed" then
+		pcall(function()
+			SmoothMoveTo(originalCFrame, nil)
+		end)
+	end
+	return ok
+end
+
+----------------------------------------------------------------------
+-- KILL AURA (Targets only)
+----------------------------------------------------------------------
+local KillAuraAttemptCooldown = setmetatable({}, { __mode = "k" })
+
+local function SetKillAura(enabled)
+	State.KillAura = enabled
+	RunIds.KillAura = RunIds.KillAura + 1
+	local myRunId = RunIds.KillAura
+
+	if enabled then
+		task.spawn(function()
+			while State.KillAura and RunIds.KillAura == myRunId do
+				if not IsToolEquipped(CONFIG.KnifeToolName) then
+					task.wait(0.3)
+				else
+					local root = GetRoot()
+					local target = nil
+					if root then
+						local now = os.clock()
+						local bestDist = CONFIG.KillAuraRange
+						for _, npc in ipairs(GetAllNPCs()) do
+							local lastAttempt = KillAuraAttemptCooldown[npc]
+							if not lastAttempt or (now - lastAttempt) > CONFIG.KillAuraRetryCooldown then
+								local pos = GetNPCPosition(npc)
+								if pos then
+									local dist = (pos - root.Position).Magnitude
+									if dist <= bestDist then
+										bestDist = dist
+										target = npc
+									end
+								end
+							end
+						end
+					end
+					if target then
+						SafeCall(AttemptTakedown, target, nil, function()
+							return (not State.KillAura) or (RunIds.KillAura ~= myRunId)
+						end)
+						KillAuraAttemptCooldown[target] = os.clock()
+						task.wait(CONFIG.KillAuraTeleportCooldown)
+					else
+						task.wait(0.4)
+					end
+				end
+			end
+		end)
+	end
+end
+
+----------------------------------------------------------------------
+-- CAMERA BREAKER
+----------------------------------------------------------------------
+local BrokenCameraCooldown = setmetatable({}, { __mode = "k" })
+
+local function AttemptBreakCamera(cameraInst)
+	local pos = GetInstancePosition(cameraInst)
+	if not pos then
+		return false
+	end
+	return TeleportAssistAction(pos, function()
+		local camera = Workspace.CurrentCamera
+		if camera then
+			camera.CFrame = CFrame.lookAt(camera.CFrame.Position, pos)
+		end
+		local char = GetCharacter()
+		local tool = char and char:FindFirstChildOfClass("Tool")
+		if tool then
+			pcall(function()
+				tool:Activate()
+			end)
+		end
+	end)
+end
+
+local function SetCameraBreaker(enabled)
+	State.CameraBreaker = enabled
+	RunIds.CameraBreaker = RunIds.CameraBreaker + 1
+	local myRunId = RunIds.CameraBreaker
+
+	if enabled then
+		task.spawn(function()
+			while State.CameraBreaker and RunIds.CameraBreaker == myRunId do
+				if not IsAnyGunEquipped() then
+					task.wait(0.3)
+				else
+					local now = os.clock()
+					local acted = false
+					for _, cam in ipairs(GetCamerasInWorkspace()) do
+						if not State.CameraBreaker or RunIds.CameraBreaker ~= myRunId then
+							break
+						end
+						local last = BrokenCameraCooldown[cam]
+						if not last or (now - last) > CONFIG.CameraRebreakCooldown then
+							BrokenCameraCooldown[cam] = os.clock()
+							SafeCall(AttemptBreakCamera, cam)
+							acted = true
+						end
+					end
+					task.wait(acted and 0.15 or 0.35)
+				end
+			end
+		end)
+	end
+end
+
+----------------------------------------------------------------------
+-- AUTO-LOOT
+----------------------------------------------------------------------
+local function GetLootInWorkspace()
+	local loot = {}
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if NameMatchesFragments(inst.Name, CONFIG.LootNameFragments) then
+			local prompt = FindPromptIn(inst)
+			if prompt then
+				table.insert(loot, { instance = inst, prompt = prompt })
+			end
+		end
+	end
+	return loot
+end
+
+local function AutoLoot(shouldAbortFn)
+	local items = GetLootInWorkspace()
+	Log("Auto-Loot: found " .. #items .. " pickup prompt(s)")
+	for _, item in ipairs(items) do
+		if shouldAbortFn and shouldAbortFn() then
+			break
+		end
+		local pos = GetInstancePosition(item.instance)
+		if pos then
+			TeleportAssistAction(pos, function()
+				TryFirePrompt(item.prompt)
+			end)
+		end
+	end
+end
+
+----------------------------------------------------------------------
+-- AUTO-BUY (Cash shop only)
+----------------------------------------------------------------------
+local function GetShopButtons()
+	local buttons = {}
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return buttons
+	end
+	for _, inst in ipairs(playerGui:GetDescendants()) do
+		if inst:IsA("TextButton") then
+			local text = string.lower(inst.Text or "")
+			if string.find(text, "buy", 1, true) or string.find(text, "%$%d") then
+				table.insert(buttons, inst)
+			end
+		end
+	end
+	return buttons
+end
+
+local function AutoBuyAffordable()
+	local buttons = GetShopButtons()
+	Log("Auto-Buy: found " .. #buttons .. " candidate buy button(s)")
+	for _, button in ipairs(buttons) do
+		if not TrySimulateClick(button) then
+			Log("Auto-Buy: could not click '" .. (button.Text or "") .. "'")
+		end
+	end
+	Log("Auto-Buy: done. Spends Cash you already have; never touches Robux gamepasses.")
+end
+
+local function AutoGetEverything()
+	Log("Auto-Get Everything: looting, then buying everything currently affordable")
+	AutoLoot()
+	AutoBuyAffordable()
+	Log("Auto-Get Everything: gamepasses skipped on purpose.")
+end
+
+----------------------------------------------------------------------
+-- TRUCK LOCATION + BODY BRING
+----------------------------------------------------------------------
+local function SetTruckLocation()
+	local root = GetRoot()
+	if not root then
+		Log("Set Truck Location: character not found")
+		return
+	end
+	State.TruckCFrame = root.CFrame
+	Log("Set Truck Location: saved. (Stand at the truck before pressing this.)")
+end
+
+local function GetBodies()
+	local bodies = {}
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if inst:IsA("Humanoid") and not IsHumanoidActuallyAlive(inst) then
+			local model = inst.Parent
+			if model and not IsPlayerCharacter(model) then
+				table.insert(bodies, model)
+			end
+		end
+	end
+	return bodies
+end
+
+local BringingBodies = false
+
+local function TeleportBodiesToTruck()
+	if BringingBodies then
+		Log("Teleport Bodies: already running")
+		return
+	end
+	if not State.TruckCFrame then
+		Log("Teleport Bodies: no truck location saved - use Set Truck Location first")
+		return
+	end
+	local hrp = GetRoot()
+	if not hrp then
+		Log("Teleport Bodies: character not found")
+		return
+	end
+
+	BringingBodies = true
+	task.spawn(function()
+		local bodies = GetBodies()
+		Log("Teleport Bodies: found " .. #bodies .. " dead body model(s), using underground transit")
+		local originalCFrame = hrp.CFrame
+
+		for i, body in ipairs(bodies) do
+			if not body or not body.Parent then
+				continue
+			end
+			local dropCFrame = State.TruckCFrame * CFrame.new((i % 5) * 2.5, 1, math.floor(i / 5) * 2.5)
+			local prompt = FindPromptIn(body)
+			local bPos = GetNPCPosition(body)
+
+			if prompt and bPos and IsValidVector3(bPos) then
+				Log("Teleport Bodies: moving to body #" .. i .. " (" .. body.Name .. ")")
+				local reachedBody = SmoothMoveTo(CFrame.new(bPos + Vector3.new(0, 0, 2.5)), nil, true)
+				if reachedBody then
+					task.wait(0.25)
+					TryFirePrompt(prompt)
+					task.wait(0.4)
+					local reachedTruck = SmoothMoveTo(State.TruckCFrame, nil, true)
+					if reachedTruck then
+						task.wait(0.25)
+						local truckPrompt = FindNearestPrompt(State.TruckCFrame.Position, 18)
+						if truckPrompt and truckPrompt ~= prompt then
+							TryFirePrompt(truckPrompt)
+							task.wait(0.3)
+						end
+					end
+				end
+			else
+				Log("Teleport Bodies: body #" .. i .. " (" .. body.Name .. ") has no ProximityPrompt, trying PivotTo")
+			end
+
+			pcall(function()
+				for _, part in ipairs(body:GetDescendants()) do
+					if part:IsA("BasePart") then
+						part.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+						part.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+					end
+				end
+				if body:IsA("Model") then
+					body:PivotTo(dropCFrame)
+				end
+			end)
+		end
+
+		SmoothMoveTo(originalCFrame, nil, true)
+		BringingBodies = false
+		Log("Teleport Bodies: done.")
+	end)
+end
+
+----------------------------------------------------------------------
+-- OBJECTIVES
+----------------------------------------------------------------------
+local ScannedObjectives = {}
+
+local function ScanObjectives()
+	ScannedObjectives = {}
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return ScannedObjectives
+	end
+	for _, inst in ipairs(playerGui:GetDescendants()) do
+		if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+			local text = inst.Text or ""
+			if string.find(text, "bjective") or string.find(text, "%d+/%d+") then
+				table.insert(ScannedObjectives, { text = text, instance = inst })
+			end
+		end
+	end
+	Log("Scan Objectives: found " .. #ScannedObjectives .. " candidate line(s)")
+	for i, o in ipairs(ScannedObjectives) do
+		Log(i .. ": " .. o.text)
+	end
+	return ScannedObjectives
+end
+
+local ObjectiveHandlers = {
+	{
+		match = "camera",
+		handler = function()
+			SetCameraBreaker(true)
+			task.wait(3)
+			SetCameraBreaker(false)
+		end,
+	},
+	{ match = "pocket", handler = function() AutoLoot() end },
+	{ match = "loot", handler = function() AutoLoot() end },
+}
+
+local function DoObjective(index)
+	local obj = ScannedObjectives[index]
+	if not obj then
+		Log("Do Objective: run Scan Objectives first, then pick a number from that list")
+		return
+	end
+	local lower = string.lower(obj.text)
+	for _, entry in ipairs(ObjectiveHandlers) do
+		if string.find(lower, entry.match, 1, true) then
+			Log("Do Objective: '" .. obj.text .. "' -> " .. entry.match)
+			entry.handler()
+			return
+		end
+	end
+	if obj.instance:IsA("TextButton") and TrySimulateClick(obj.instance) then
+		Log("Do Objective: clicked the matching button directly")
+		return
+	end
+	Log("Do Objective: no handler yet for '" .. obj.text .. "' - add one to ObjectiveHandlers")
+end
+
+----------------------------------------------------------------------
+-- FARM LOOP
+----------------------------------------------------------------------
+local function FarmTick(shouldAbortFn)
+	if IsToolEquipped(CONFIG.KnifeToolName) or IsAnyGunEquipped() then
+		for _, npc in ipairs(GetAllNPCs()) do
+			if shouldAbortFn and shouldAbortFn() then return end
+			AttemptTakedown(npc, nil, shouldAbortFn)
+		end
+	end
+
+	if shouldAbortFn and shouldAbortFn() then return end
+	AutoLoot(shouldAbortFn)
+
+	if shouldAbortFn and shouldAbortFn() then return end
+	if State.TruckCFrame then
+		TeleportBodiesToTruck()
+	end
+
+	if shouldAbortFn and shouldAbortFn() then return end
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if playerGui then
+		for _, inst in ipairs(playerGui:GetDescendants()) do
+			if shouldAbortFn and shouldAbortFn() then return end
+			if inst:IsA("TextButton") then
+				local t = string.lower(inst.Text or "")
+				if string.find(t, "head home", 1, true) or string.find(t, "sell", 1, true) or string.find(t, "pull", 1, true) then
+					TrySimulateClick(inst)
+				end
+			end
+		end
+	end
+
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if shouldAbortFn and shouldAbortFn() then return end
+		if inst:IsA("ProximityPrompt") then
+			local hint = string.lower(inst.ActionText or "")
+			if string.find(hint, "sell", 1, true) or string.find(hint, "lever", 1, true) then
+				local pos = GetInstancePosition(inst.Parent)
+				if pos then
+					TeleportAssistAction(pos, function()
+						TryFirePrompt(inst)
+					end)
+				end
+			end
+		end
+	end
+end
+
+local function SetFarm(enabled)
+	State.Farm = enabled
+	RunIds.Farm = RunIds.Farm + 1
+	local myRunId = RunIds.Farm
+
+	if enabled then
+		local function abortCheck()
+			return (not State.Farm) or (RunIds.Farm ~= myRunId)
+		end
+		task.spawn(function()
+			while not abortCheck() do
+				SafeCall(FarmTick, abortCheck)
+				task.wait(CONFIG.FarmLoopDelay)
+			end
+		end)
+	end
+end
+
+----------------------------------------------------------------------
+-- REMOTE / PROMPT LOGGER
+-- FIXED: uses dot-calls (IsA / GetFullName) + setnamecallmethod(method)
+-- so hooking __namecall NEVER clobbers FireServer/InvokeServer!
+----------------------------------------------------------------------
+local RemoteLoggerHooked = false
+local RemoteLoggerOriginalNamecall = nil
+local InstanceIsA = game.IsA
+local InstanceGetFullName = game.GetFullName
+
+local function SetRemoteLogger(enabled)
+	State.RemoteLogger = enabled
+	if not enabled then
+		if RemoteLoggerHooked and RemoteLoggerOriginalNamecall and typeof(getrawmetatable) == "function" then
+			pcall(function()
+				local mt = getrawmetatable(game)
+				if typeof(setreadonly) == "function" then
+					setreadonly(mt, false)
+				end
+				mt.__namecall = RemoteLoggerOriginalNamecall
+				if typeof(setreadonly) == "function" then
+					setreadonly(mt, true)
+				end
+			end)
+			RemoteLoggerHooked = false
+			RemoteLoggerOriginalNamecall = nil
+		end
+		Log("Remote Logger: off")
+		return
+	end
+
+	if RemoteLoggerHooked then
+		Log("Remote Logger: already on")
+		return
+	end
+
+	if typeof(getrawmetatable) ~= "function"
+		or typeof(newcclosure) ~= "function"
+		or typeof(getnamecallmethod) ~= "function"
+	then
+		Log("Remote Logger: executor missing getrawmetatable/newcclosure/getnamecallmethod")
+		State.RemoteLogger = false
+		return
+	end
+
+	local ok, err = pcall(function()
+		local mt = getrawmetatable(game)
+		local oldNamecall = mt.__namecall
+		if typeof(setreadonly) == "function" then
+			setreadonly(mt, false)
+		end
+		mt.__namecall = newcclosure(function(self, ...)
+			local method = getnamecallmethod()
+			if State.RemoteLogger
+				and (method == "FireServer" or method == "InvokeServer")
+				and typeof(self) == "Instance"
+				and (InstanceIsA(self, "RemoteEvent") or InstanceIsA(self, "RemoteFunction"))
+			then
+				local fullName = InstanceGetFullName(self)
+				task.defer(Log, "Remote: " .. fullName .. " ." .. method)
+			end
+			if typeof(setnamecallmethod) == "function" then
+				setnamecallmethod(method)
+			end
+			return oldNamecall(self, ...)
+		end)
+		if typeof(setreadonly) == "function" then
+			setreadonly(mt, true)
+		end
+		RemoteLoggerOriginalNamecall = oldNamecall
+		RemoteLoggerHooked = true
+	end)
+	if not ok then
+		State.RemoteLogger = false
+		Log("Remote Logger: failed to hook (" .. tostring(err) .. ")")
+	else
+		Log("Remote Logger: on (safe mode - won't block hits)")
+	end
+end
+
+----------------------------------------------------------------------
+-- UNLOAD / CLEANUP
+----------------------------------------------------------------------
+local function Unload()
+	State.KillAura = false
+	State.CameraBreaker = false
+	State.Farm = false
+	RunIds.KillAura = RunIds.KillAura + 1
+	RunIds.CameraBreaker = RunIds.CameraBreaker + 1
+	RunIds.Farm = RunIds.Farm + 1
+
+	pcall(SetNoclip, false)
+	pcall(SetFly, false)
+	pcall(SetAntiAFK, false)
+	pcall(SetRemoteLogger, false)
+
+	for key in pairs(Connections) do
+		DisconnectKey(key)
+	end
+
+	if HubGui then
+		pcall(function()
+			HubGui:Destroy()
+		end)
+		HubGui = nil
+	end
+
+	local playerGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+	if playerGui then
+		for _, name in ipairs({ "SKS_Hub", "SKS_EmergencyError" }) do
+			local old = playerGui:FindFirstChild(name)
+			if old then
+				pcall(function()
+					old:Destroy()
+				end)
+			end
+		end
+	end
+
+	if GlobalEnv.__SKS_HUB and GlobalEnv.__SKS_HUB.Unload == Unload then
+		GlobalEnv.__SKS_HUB = nil
+	end
+	print("[SKS] Unloaded cleanly.")
+end
+
+GlobalEnv.__SKS_HUB = { Unload = Unload }
+
+----------------------------------------------------------------------
+-- UI (mobile-friendly drag + minimize)
+----------------------------------------------------------------------
+local UI_BUILD_OK, UI_BUILD_ERR = pcall(function()
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "SKS_Hub"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+HubGui = ScreenGui
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 300, 0, 440)
+Main.Position = UDim2.new(0, 20, 0, 80)
+Main.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+Main.Active = true
+Main.Parent = ScreenGui
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -28, 0, 24)
+Title.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+Title.Text = "Silent Killer Simulator - mc1h hub"
+Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+Title.Font = Enum.Font.SourceSansBold
+Title.TextSize = 14
+Title.Active = true
+Title.Parent = Main
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 28, 0, 24)
+MinBtn.Position = UDim2.new(1, -28, 0, 0)
+MinBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+MinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+MinBtn.Font = Enum.Font.SourceSansBold
+MinBtn.TextSize = 16
+MinBtn.Text = "-"
+MinBtn.Parent = Main
+
+-- Touch + Mouse drag on Title bar
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+Title.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = Main.Position
+	end
+end)
+
+Connections.UIDragChanged = UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+end)
+
+Connections.UIDragEnded = UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Position = UDim2.new(0, 0, 0, 24)
+Scroll.Size = UDim2.new(1, 0, 1, -24 - 100)
+Scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+Scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Scroll.ScrollBarThickness = 6
+Scroll.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+Scroll.BorderSizePixel = 0
+Scroll.Parent = Main
+
+local LogFrame = Instance.new("Frame")
+LogFrame.Position = UDim2.new(0, 0, 1, -100)
+LogFrame.Size = UDim2.new(1, 0, 0, 100)
+LogFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+LogFrame.Parent = Main
+
+local minimized = false
+MinBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	Scroll.Visible = not minimized
+	LogFrame.Visible = not minimized
+	Main.Size = minimized and UDim2.new(0, 300, 0, 24) or UDim2.new(0, 300, 0, 440)
+	MinBtn.Text = minimized and "+" or "-"
+end)
+
+local Layout = Instance.new("UIListLayout")
+Layout.SortOrder = Enum.SortOrder.LayoutOrder
+Layout.Padding = UDim.new(0, 4)
+Layout.Parent = Scroll
+
+local LayoutOrderCounter = 0
+local function NextOrder()
+	LayoutOrderCounter = LayoutOrderCounter + 1
+	return LayoutOrderCounter
+end
+
+local function Section(text)
+	local lbl = Instance.new("TextLabel")
+	lbl.LayoutOrder = NextOrder()
+	lbl.Size = UDim2.new(1, -8, 0, 20)
+	lbl.Position = UDim2.new(0, 4, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.TextColor3 = Color3.fromRGB(255, 200, 80)
+	lbl.Font = Enum.Font.SourceSansBold
+	lbl.TextSize = 14
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Text = text
+	lbl.Parent = Scroll
+end
+
+local function Row()
+	local row = Instance.new("Frame")
+	row.LayoutOrder = NextOrder()
+	row.Size = UDim2.new(1, -8, 0, 28)
+	row.Position = UDim2.new(0, 4, 0, 0)
+	row.BackgroundTransparency = 1
+	row.Parent = Scroll
+	return row
+end
+
+local function Button(text, callback)
+	local row = Row()
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 1, 0)
+	btn.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.SourceSans
+	btn.TextSize = 14
+	btn.Text = text
+	btn.Parent = row
+	btn.MouseButton1Click:Connect(function()
+		SafeCall(callback)
+	end)
+	return btn
+end
+
+local function Toggle(text, default, callback)
+	local row = Row()
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 1, 0)
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.SourceSans
+	btn.TextSize = 14
+	local state = default
+	local function refresh()
+		btn.BackgroundColor3 = state and Color3.fromRGB(60, 120, 60) or Color3.fromRGB(45, 45, 45)
+		btn.Text = text .. ": " .. (state and "ON" or "OFF")
+	end
+	refresh()
+	btn.Parent = row
+	btn.MouseButton1Click:Connect(function()
+		state = not state
+		refresh()
+		SafeCall(callback, state)
+	end)
+	if default then
+		SafeCall(callback, true)
+	end
+	return btn
+end
+
+local function NumberField(text, default, callback)
+	local row = Row()
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.55, 0, 1, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+	lbl.Font = Enum.Font.SourceSans
+	lbl.TextSize = 13
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Text = text
+	lbl.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.3, 0, 1, 0)
+	box.Position = UDim2.new(0.55, 0, 0, 0)
+	box.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+	box.TextColor3 = Color3.fromRGB(255, 255, 255)
+	box.Text = tostring(default)
+	box.Parent = row
+
+	local apply = Instance.new("TextButton")
+	apply.Size = UDim2.new(0.15, 0, 1, 0)
+	apply.Position = UDim2.new(0.85, 0, 0, 0)
+	apply.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
+	apply.TextColor3 = Color3.fromRGB(255, 255, 255)
+	apply.Text = "Set"
+	apply.Parent = row
+	apply.MouseButton1Click:Connect(function()
+		local n = tonumber(box.Text)
+		if n then
+			SafeCall(callback, n)
+		else
+			Log(text .. ": '" .. box.Text .. "' is not a number")
+		end
+	end)
+end
+
+-- Movement
+Section("Movement")
+NumberField("WalkSpeed", State.WalkSpeed, function(n)
+	State.WalkSpeed = n
+	ApplyMovementStats()
+	Log("WalkSpeed set to " .. n)
+end)
+NumberField("JumpHeight", State.JumpHeight, function(n)
+	State.JumpHeight = n
+	ApplyMovementStats()
+	Log("JumpHeight set to " .. n)
+end)
+Toggle("Noclip", false, function(v)
+	SetNoclip(v)
+end)
+Toggle("Fly", false, function(v)
+	SetFly(v)
+end)
+NumberField("Fly Speed", State.FlySpeed, function(n)
+	State.FlySpeed = n
+end)
+
+-- Utility
+Section("Utility")
+Toggle("Anti-AFK", true, function(v)
+	SetAntiAFK(v)
+end)
+Button("Set Truck Location (stand at the truck first)", SetTruckLocation)
+Button("Teleport Bodies To Truck", TeleportBodiesToTruck)
+
+-- Combat
+Section("Combat")
+NumberField("Kill Aura Range (studs)", CONFIG.KillAuraRange, function(n)
+	CONFIG.KillAuraRange = n
+end)
+NumberField("Travel Speed (studs/s)", CONFIG.TravelSpeed, function(n)
+	CONFIG.TravelSpeed = math.max(5, n)
+	Log("Travel Speed set to " .. CONFIG.TravelSpeed)
+end)
+Toggle("Underground Transit (hide from civilians)", CONFIG.UseUndergroundTransit, function(v)
+	CONFIG.UseUndergroundTransit = v
+end)
+Toggle("Kill Aura - Targets Only (needs " .. CONFIG.KnifeToolName .. ")", false, function(v)
+	SetKillAura(v)
+end)
+Toggle("Camera Breaker (needs a gun)", false, function(v)
+	SetCameraBreaker(v)
+end)
+
+-- Economy
+Section("Economy")
+Button("Auto-Buy Everything Affordable (Cash)", AutoBuyAffordable)
+Button("Auto-Get Everything (loot + affordable buys, no gamepasses)", AutoGetEverything)
+Toggle("Farm Loop (auto kill/loot/sell cycle)", false, function(v)
+	SetFarm(v)
+end)
+
+-- Objectives
+Section("Objectives")
+Button("Scan Objectives (results print to the log below)", ScanObjectives)
+NumberField("Do Objective # (from scan list above)", 1, function(n)
+	DoObjective(math.floor(n))
+end)
+
+-- Dev Tools
+Section("Dev Tools")
+Button("Scan NPCs (print real names & targets)", ScanNPCs)
+Toggle("Remote/Prompt Logger", false, function(v)
+	SetRemoteLogger(v)
+end)
+Button("Unload Hub", Unload)
+
+LogLabel = Instance.new("TextLabel")
+LogLabel.Size = UDim2.new(1, -8, 1, -8)
+LogLabel.Position = UDim2.new(0, 4, 0, 4)
+LogLabel.BackgroundTransparency = 1
+LogLabel.TextColor3 = Color3.fromRGB(180, 255, 180)
+LogLabel.Font = Enum.Font.Code
+LogLabel.TextSize = 12
+LogLabel.TextXAlignment = Enum.TextXAlignment.Left
+LogLabel.TextYAlignment = Enum.TextYAlignment.Top
+LogLabel.TextWrapped = true
+LogLabel.Text = ""
+LogLabel.Parent = LogFrame
+
+Log("Loaded fix12. Underground transit (35 studs/s) + underground body bring.")
+
+end)
+
+if not UI_BUILD_OK then
+	print("[SKS] UI BUILD FAILED:", UI_BUILD_ERR)
+	local ok = pcall(function()
+		local emergencyGui = Instance.new("ScreenGui")
+		emergencyGui.Name = "SKS_EmergencyError"
+		emergencyGui.ResetOnSpawn = false
+		emergencyGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+		local panel = Instance.new("TextLabel")
+		panel.Size = UDim2.new(0, 340, 0, 120)
+		panel.Position = UDim2.new(0, 20, 0, 80)
+		panel.BackgroundColor3 = Color3.fromRGB(120, 20, 20)
+		panel.TextColor3 = Color3.fromRGB(255, 255, 255)
+		panel.TextWrapped = true
+		panel.Font = Enum.Font.SourceSans
+		panel.TextSize = 14
+		panel.Text = "SKS hub failed to build its menu:\n" .. tostring(UI_BUILD_ERR)
+		panel.Parent = emergencyGui
+	end)
+	if not ok then
+		print("[SKS] Could not show emergency error panel.")
+	end
+end
